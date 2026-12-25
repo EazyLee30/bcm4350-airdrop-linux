@@ -102,10 +102,15 @@ index 62d072b..71c1e7d 100644
  	return -ENOMEM;
  }
 diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
-index a3d6623..d8a2dfd 100644
+index a3d6623..b67bf4b 100644
 --- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
 +++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
-@@ -8,6 +8,7 @@
+@@ -4,10 +4,12 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/delay.h>
+ #include <linux/etherdevice.h>
  #include <linux/module.h>
  #include <linux/inetdevice.h>
  #include <linux/property.h>
@@ -113,14 +118,16 @@ index a3d6623..d8a2dfd 100644
  #include <net/cfg80211.h>
  #include <net/rtnetlink.h>
  #include <net/addrconf.h>
-@@ -699,6 +700,171 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
+@@ -699,6 +701,203 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
  	}
  }
  
 +#define BCM4350_IOCTL_INJECT			401
-+#define BCM4350_MON_TX_BATCH_MAX		4096
++/* Must stay <= BRCMF_TX_IOCTL_MAX_MSG_SIZE (1518) so msgbuf never truncates */
++#define BCM4350_MON_TX_BATCH_MAX		1516
 +#define BCM4350_MON_TX_QLEN_MAX			256
-+#define BCM4350_MON_TX_MAX_FRAME		1800
++#define BCM4350_MON_TX_MAX_FRAME		1508
++#define BCM4350_MON_TX_MAX_RETRIES		12
 +
 +struct bcm4350_tx_hdr {
 +	__le16 frame_len;
@@ -206,14 +213,19 @@ index a3d6623..d8a2dfd 100644
 +	struct brcmf_if *mon_if;
 +	struct sk_buff *skb;
 +	u8 *buf = drvr->mon_tx_buf;
++	u8 *ioct_buf;
 +
 +	if (!buf || !drvr->mon_inject_fw)
 +		return;
++
++	ioct_buf = buf + BCM4350_MON_TX_BATCH_MAX;
 +
 +	while (drvr->bus_if->state == BRCMF_BUS_UP) {
 +		u32 batch_len = 0;
 +		u32 batch_pkts = 0;
 +		u32 batch_bytes = 0;
++		int retries;
++		int err = -ENODEV;
 +
 +		while ((skb = skb_dequeue(&drvr->mon_tx_q)) != NULL) {
 +			u16 rtap_len, flags;
@@ -232,6 +244,13 @@ index a3d6623..d8a2dfd 100644
 +
 +			frame_len = skb->len - rtap_len;
 +			step = ALIGN(sizeof(*hdr) + frame_len, 4);
++			if (step > BCM4350_MON_TX_BATCH_MAX) {
++				mon_if = READ_ONCE(drvr->mon_if);
++				if (mon_if && mon_if->ndev)
++					mon_if->ndev->stats.tx_dropped++;
++				dev_kfree_skb_any(skb);
++				continue;
++			}
 +
 +			if (batch_len && batch_len + step > BCM4350_MON_TX_BATCH_MAX) {
 +				skb_queue_head(&drvr->mon_tx_q, skb);
@@ -261,9 +280,27 @@ index a3d6623..d8a2dfd 100644
 +		if (!pri_ifp || drvr->bus_if->state != BRCMF_BUS_UP)
 +			break;
 +
++		for (retries = 0; retries < BCM4350_MON_TX_MAX_RETRIES; retries++) {
++			mon_if = READ_ONCE(drvr->mon_if);
++			if (drvr->bus_if->state != BRCMF_BUS_UP ||
++			    !mon_if || !mon_if->ndev ||
++			    !netif_carrier_ok(mon_if->ndev)) {
++				err = -ENETDOWN;
++				break;
++			}
++
++			memcpy(ioct_buf, buf, batch_len);
++			err = brcmf_fil_cmd_data_set(pri_ifp,
++						     BCM4350_IOCTL_INJECT,
++						     ioct_buf, batch_len);
++			if (err == 0)
++				break;
++
++			usleep_range(1500, 3000);
++		}
++
 +		mon_if = READ_ONCE(drvr->mon_if);
-+		if (brcmf_fil_cmd_data_set(pri_ifp, BCM4350_IOCTL_INJECT,
-+					   buf, batch_len) == 0) {
++		if (err == 0) {
 +			if (mon_if && mon_if->ndev) {
 +				mon_if->ndev->stats.tx_packets += batch_pkts;
 +				mon_if->ndev->stats.tx_bytes += batch_bytes;
@@ -285,7 +322,7 @@ index a3d6623..d8a2dfd 100644
  static int brcmf_net_mon_open(struct net_device *ndev)
  {
  	struct brcmf_if *ifp = netdev_priv(ndev);
-@@ -712,17 +878,21 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+@@ -712,17 +911,21 @@ static int brcmf_net_mon_open(struct net_device *ndev)
  	if (err) {
  		bphy_err(drvr, "BRCMF_C_GET_MONITOR error (%d)\n", err);
  		return err;
@@ -311,7 +348,7 @@ index a3d6623..d8a2dfd 100644
  }
  
  static int brcmf_net_mon_stop(struct net_device *ndev)
-@@ -730,14 +900,20 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
+@@ -730,14 +933,20 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
  	struct brcmf_if *ifp = netdev_priv(ndev);
  	struct brcmf_pub *drvr = ifp->drvr;
  	u32 monitor;
@@ -337,7 +374,7 @@ index a3d6623..d8a2dfd 100644
  
  	return err;
  }
-@@ -745,8 +921,19 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
+@@ -745,8 +954,19 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
  static netdev_tx_t brcmf_net_mon_start_xmit(struct sk_buff *skb,
  					    struct net_device *ndev)
  {
@@ -358,7 +395,7 @@ index a3d6623..d8a2dfd 100644
  	return NETDEV_TX_OK;
  }
  
-@@ -754,6 +941,7 @@ static const struct net_device_ops brcmf_netdev_ops_mon = {
+@@ -754,6 +974,7 @@ static const struct net_device_ops brcmf_netdev_ops_mon = {
  	.ndo_open = brcmf_net_mon_open,
  	.ndo_stop = brcmf_net_mon_stop,
  	.ndo_start_xmit = brcmf_net_mon_start_xmit,
@@ -366,28 +403,28 @@ index a3d6623..d8a2dfd 100644
  };
  
  int brcmf_net_mon_attach(struct brcmf_if *ifp)
-@@ -766,6 +954,10 @@ int brcmf_net_mon_attach(struct brcmf_if *ifp)
+@@ -766,6 +987,10 @@ int brcmf_net_mon_attach(struct brcmf_if *ifp)
  
  	ndev = ifp->ndev;
  	ndev->netdev_ops = &brcmf_netdev_ops_mon;
-+	ndev->mtu = 1800;
++	ndev->mtu = 1524;
 +	ndev->min_mtu = 68;
-+	ndev->max_mtu = 1800;
++	ndev->max_mtu = 1524;
 +	eth_hw_addr_set(ndev, drvr->mac);
  
  	err = cfg80211_register_netdevice(ndev);
  	if (err)
-@@ -1371,6 +1563,9 @@ int brcmf_attach(struct device *dev)
+@@ -1371,6 +1596,9 @@ int brcmf_attach(struct device *dev)
  		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
  
  	mutex_init(&drvr->proto_block);
 +	skb_queue_head_init(&drvr->mon_tx_q);
 +	INIT_WORK(&drvr->mon_tx_work, brcmf_mon_tx_worker);
-+	drvr->mon_tx_buf = kmalloc(BCM4350_MON_TX_BATCH_MAX, GFP_KERNEL);
++	drvr->mon_tx_buf = kmalloc(BCM4350_MON_TX_BATCH_MAX * 2, GFP_KERNEL);
  
  	/* Link to bus module */
  	drvr->hdrlen = 0;
-@@ -1487,6 +1682,7 @@ void brcmf_detach(struct device *dev)
+@@ -1487,6 +1715,7 @@ void brcmf_detach(struct device *dev)
  #endif
  
  	brcmf_bus_change_state(bus_if, BRCMF_BUS_DOWN);
@@ -395,7 +432,7 @@ index a3d6623..d8a2dfd 100644
  	/* make sure primary interface removed last */
  	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
  		struct brcmf_if *ifp = drvr->iflist[i];
-@@ -1521,9 +1717,13 @@ void brcmf_detach(struct device *dev)
+@@ -1521,9 +1750,13 @@ void brcmf_detach(struct device *dev)
  	brcmf_proto_detach(drvr);
  
  	if (drvr->mon_if) {

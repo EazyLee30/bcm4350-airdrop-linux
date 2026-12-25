@@ -156,7 +156,7 @@ This removes the DKMS module, deletes `/etc/modprobe.d/brcmfmac-4350-airdrop.con
 - **Channel constraint in Shared mode**: Apple devices only visit AWDL social channels **6**, **44**, and **149**. On a non-social Wi-Fi channel, switch `/etc/owly/drivers.toml` to `mode = "exclusive"`.
 - **2.4 GHz throughput**: On channel 6, iPhones spend only 1–2 of every 16 AWDL slots on 2.4 GHz; large transfers are significantly faster on a 5 GHz AP on channel 44 or 149 (or in `exclusive` mode).
 - **SplitRX zero-copy scope**: The zero-copy `LBF_RX_FRAG` fast path intentionally targets AWDL Data frames (`BSSID 00:25:00:ff:94:73`) so normal `wlp2s0` Wi-Fi frames are never stolen from `wlc_recvdata`. Non-AWDL data frames captured on `owlymon0` remain limited to the 86-byte TCM head fragment.
-- **Monitor MTU**: `owlymon0` caps `mtu` and `max_mtu` at `1800` bytes (the `lbuf_alloc` ceiling minus `204` bytes of `wlc_d11hdrs` TX headroom). Standard `awdl0` MTU `1450` frames fit cleanly; large multi-frame A-MSDUs (`tx_amsdu = true`) are bounded to `1800` bytes.
+- **Monitor MTU**: `owlymon0` caps `mtu` and `max_mtu` at `1524` bytes (`1508` B max 802.11 frame + `16` B Radiotap header, keeping `IOCTL 401` batches within `brcmfmac`'s `BRCMF_TX_IOCTL_MAX_MSG_SIZE = 1518` B PCIe `msgbuf` DMA buffer without truncation). Standard `awdl0` MTU `1450` frames (`1492` B over the air) fit cleanly; multi-frame A-MSDUs (`tx_amsdu = true`) are bounded to `1508` bytes.
 - **Kernel updates**: `kernel/brcmfmac-bcm4350-mon.patch` is generated against Linux `7.3.10`. Minor 7.3.x updates rebuild automatically via DKMS; future major kernel releases that change `brcmfmac` internals may require rebasing the ~280-line patch.
 
 ## Credits
