@@ -1,163 +1,169 @@
-# bcm4350-airdrop-linux
+<p align="center">
+  <img src="docs/banner.png" alt="bcm4350-airdrop-linux banner" width="100%">
+</p>
 
-Native iOS / macOS **AirDrop (AWDL)** on Linux using the **built-in Broadcom BCM4350C2 (`14e4:43a3`)** Wi-Fi card — **no external USB Wi-Fi dongle required**.
+<div align="center">
+  <img src="docs/icon.png" alt="bcm4350-airdrop-linux icon" width="112" height="112">
+  <h1>bcm4350-airdrop-linux</h1>
+  <p><strong>Native iOS / macOS AirDrop for Broadcom BCM4350C2 MacBooks on Linux.</strong></p>
+  <p>BCM4350C2 (14e4:43a3) · ARMv7-R firmware patch · brcmfmac DKMS · Owly &amp; Omdrop</p>
+  <p>
+    <img alt="Firmware patch" src="https://img.shields.io/badge/firmware-BCM4350--MON--V1-a9dc62?style=flat-square">
+    <img alt="Driver" src="https://img.shields.io/badge/driver-brcmfmac%20DKMS-7aa2f7?style=flat-square">
+    <img alt="Target" src="https://img.shields.io/badge/target-7.35.180.133-c0caf5?style=flat-square">
+    <a href="LICENSE"><img alt="Code license" src="https://img.shields.io/badge/code-MIT%20%2F%20ISC-9ece6a?style=flat-square"></a>
+  </p>
+  <p><a href="#what-it-unlocks">Capabilities</a> · <a href="#verified-on-hardware">Hardware test</a> · <a href="#architecture">Architecture</a> · <a href="#build-and-install">Build &amp; install</a> · <a href="#current-limits">Limits</a> · <a href="docs/ARCHITECTURE.md">Reverse engineering</a></p>
+</div>
 
-> **Tested & verified on:** Apple MacBook9,1 (2016 12-inch MacBook) · Broadcom BCM4350C2 (`14e4:43a3` rev 05, `106b:0158`) · Firmware `7.35.180.133` (`FWID 01-c45b39d6`) · Omarchy Linux (`7.3.10-6-omarchy`) · [Owly](https://github.com/t4t5/owly) + [Omdrop](https://github.com/netmojo-systems/omdrop-plugin).
+**bcm4350-airdrop-linux** runs native AirDrop (AWDL) directly on the built-in Broadcom BCM4350C2 Wi-Fi card of Intel MacBooks under Linux. A small ARMv7-R Thumb-2 firmware patch unlocks Radiotap monitor RX, zero-copy SplitRX AWDL data delivery and raw 802.11 frame injection; a matching `brcmfmac` DKMS module exposes `owlymon0` so [Owly](https://github.com/t4t5/owly) and [Omdrop](https://github.com/netmojo-systems/omdrop-plugin) talk to nearby iPhones, iPads and Macs **with no external USB Wi-Fi dongle and without disconnecting Wi-Fi on social channels 6, 44 or 149.**
 
----
+本项目为搭载 **Broadcom BCM4350C2 (`14e4:43a3`)** 内置网卡的 MacBook 提供 Linux 原生隔空投送（AirDrop）支持：通过 1.6 KB ARMv7-R 固件补丁与约 280 行 `brcmfmac` DKMS 驱动补丁，解锁 Radiotap 监听、PCIe SplitRX 零拷贝 AWDL 数据帧直通与 802.11 原始帧注入，直接对接 Owly 与 Omarchy 顶部栏 Omdrop，在 6 / 44 / 149 信道下可不断网收发文件，且不分发任何 Broadcom 闭源二进制。
 
-## Why This Exists
+## What it unlocks
 
-Broadcom's FullMAC `brcmfmac` Linux driver does not support monitor mode or raw 802.11 frame injection on BCM4350, `seemoo-lab/nexmon` does not support BCM4350C2, and BCM4350's 7.35 firmware has no offloaded firmware AWDL (`awdl*` iovars do not exist — macOS ran AWDL in host software on this chip).
+On BCM4350C2, macOS ran AWDL in host software rather than offloading it into Wi-Fi firmware (`awdl*` iovars do not exist in RAM or ROM). Stock `brcmfmac` has no monitor or injection support on this chip, and `nexmon` does not cover BCM4350C2. This repository bridges that gap cleanly from source:
 
-This repository breaks through all three walls with two minimal, clean, fully reversible components:
+| Layer | Provided on the built-in BCM4350C2 |
+| --- | --- |
+| Radiotap monitor RX | `WLC_SET_MONITOR(2)` outputs tagged 24-byte Radiotap headers (TSF, flags, rate, primary 20 MHz channel frequency, RSSI, noise) and full 802.11 frames with FCS |
+| Zero-copy SplitRX AWDL | Intercepts Broadcom PCIe `LBF_RX_FRAG` data frames carrying AWDL BSSID (`00:25:00:ff:94:73`) in place, stitching the Radiotap+802.11 header onto the host DMA payload without truncating IPv6/TCP segments |
+| Raw 802.11 TX injection | Batched `IOCTL 401` (`BCM4350_IOCTL_INJECT`) via `wlc_sendctl` (`0x196350`) with Legacy and HT MCS/SGI `ratespec_t` encoding over a high-priority kernel workqueue |
+| Wi-Fi coexistence | `managed + monitor` (Shared mode on channels 6, 44, 149) keeps normal Wi-Fi traffic on full SplitRX untouched; `IBSS + monitor` is also advertised for Exclusive 5 GHz sessions |
+| Safe firmware detection | `brcmfmac` probes `IOCTL 400` (`BCM4350-MON-V1`) at attach time; booting stock firmware leaves driver behavior completely unchanged |
+| Local-only patching | `firmware/build.py` reads your local `linux-firmware` image, verifies its exact SHA-256, and writes the patched copy to `/usr/lib/firmware/omdrop-4350/` without touching stock files |
 
-1. **ARMv7-R Thumb-2 Firmware Patch (`firmware/patch.c`, ~1.6 KB)**
-   - Built locally from your system's existing `brcmfmac4350c2-pcie.bin` (**no Broadcom binary is redistributed**).
-   - Unlocks **Radiotap Monitor RX** (`WLC_SET_MONITOR(2)`), **zero-copy PCIe SplitRX (`LBF_RX_FRAG`) delivery** for full-size AWDL data frames, and **batched raw 802.11 TX injection** (`IOCTL 401` via `wlc_sendctl`) with Legacy & HT MCS/SGI rates.
-2. **Minimal `brcmfmac` Linux Kernel Patch (`kernel/brcmfmac-bcm4350-mon.patch`, ~280 LoC)**
-   - Packaged via **DKMS** (`brcmfmac-4350-mon/1.0`) — leaves stock firmware and stock modules cleanly restorable.
-   - Auto-probes `BCM4350-MON-V1` at attach time, exposes `NL80211_IFTYPE_MONITOR` (`managed + monitor` for Shared mode and `IBSS + monitor` for Exclusive mode), demuxes tagged Radiotap frames in `msgbuf.c`, and injects queued Radiotap frames via a high-priority workqueue.
+## Verified on hardware
 
+Exercised on an **Apple MacBook9,1** (2016 12-inch MacBook, Broadcom BCM4350C2 `14e4:43a3` rev 05 / `106b:0158`, stock firmware `7.35.180.133` `FWID 01-c45b39d6`) running **Omarchy Linux (`7.3.10-6-omarchy`)**:
+
+```text
+station   wlp2s0 (brcmfmac, 14e4:43a3), tested
+mode      shared, channel 6
+card      phy5: ad-hoc yes, AP yes, active monitor no, monitor beside the station yes
+regdom    CN
+channels  6 ok, 44 ok, 149 ok
+ready
 ```
-iPhone / Mac (AirDrop / AWDL)
-        ▲  ▼  802.11 AWDL Action + Data (ch 6 / 44 / 149) + BLE wake-up
-┌──────────────────────────────────────────────────────────┐
-│ BCM4350C2 ARMv7-R Firmware (BCM4350-MON-V1 @ 0x218400)   │
-│  • wl_monitor_hook + wlc_recv SplitRX zero-copy RX       │
-│  • wlc_ioctl_hook (400 PING / 401 INJECT -> wlc_sendctl) │
-└───────────────────────────▲──────────────────────────────┘
-                            │ PCIe msgbuf (wlp2s0 Wi-Fi stays up!)
-┌───────────────────────────▼──────────────────────────────┐
-│ Patched brcmfmac (DKMS)                                  │
-│  • owlymon0 (ARPHRD_IEEE80211_RADIOTAP, RX + TX inject)  │
-└───────────────────────────▲──────────────────────────────┘
-                            │ AF_PACKET Radiotap
-┌───────────────────────────▼──────────────────────────────┐
-│ Owly (owlyd / owly-awdl) -> awdl0 (fe80::/64)            │
-│ Omdrop / owly CLI        -> AirDrop HTTPS/TLS + mDNS     │
-└──────────────────────────────────────────────────────────┘
+
+- **RF-air injection check**: Spoofed 802.11 Probe Requests injected through `owlymon0` produced live over-the-air Probe Responses from nearby access points.
+- **Bidirectional AWDL IPv6**: `ping -6` against a nearby Apple device over `awdl0` returned **10/10 replies with 0% loss** (`48.1 ms` min RTT, zero-copy `rx_lfrag_ok` active, zero firmware drops or traps).
+- **End-to-end AirDrop**: `owly browse` completed TCP + TLS + HTTPS `/Discover` against a real Apple peer, and `omdrop` sent and received files while `wlp2s0` remained associated at full link rate.
+
+## Architecture
+
+```text
+iPhone / iPad / Mac (AirDrop / AWDL + BLE wake-up)
+                       │
+      802.11 AWDL Action & Data (ch 6 / 44 / 149)
+                       │
+    BCM4350C2 ARMv7-R firmware (BCM4350-MON-V1)
+    0x218400..0x219400 · arena_start -> 0x219400
+       ┌───────────────┴───────────────┐
+  wl_monitor_hook               wlc_ioctl_hook
+  wlc_recv SplitRX              400 PING / 401 INJECT
+  zero-copy LBF_RX_FRAG         -> wlc_sendctl (0x196350)
+       └───────────────┬───────────────┘
+                  PCIe msgbuf
+        (wlp2s0 Wi-Fi SplitRX untouched)
+                       │
+          Patched brcmfmac (DKMS)
+     msgbuf.c demux · core.c TX workqueue
+       owlymon0 (ARPHRD_IEEE80211_RADIOTAP)
+                       │
+           AF_PACKET Radiotap RX / TX
+                       │
+            Owly (owlyd / owly-awdl)
+               awdl0 (fe80::/64)
+                       │
+          Omdrop / owly CLI (HTTPS/TLS + mDNS)
 ```
 
----
+The firmware patch compiles with freestanding `clang --target=thumbv7r-none-eabi` + `ld.lld` into a 1.6 KB flat binary appended after the original FWID footer (`0x2181c0..0x2182c8`), moving only the heap `arena_start` literal at `0x1ddf7c` to `0x219400`. Three 4-byte hooks (`0x1917ba`, `0x19cd5a`, `0x1e7264`) wire RX, zero-copy SplitRX AWDL, and TX injection without ucode compression or flashpatches.
 
-## Verified Real-World Results
+On Broadcom PCIe `msgbuf`, D11 SplitRX splits incoming Data frames into 86 bytes in dongle TCM (`p->data`) plus the remaining payload already DMA'd into host memory (`host_buf + 0x84`). For AWDL BSSID (`00:25:00:ff:94:73`) frames, `wl_monitor_hook` prepends the 32-byte tag+Radiotap header directly in `p`'s 40-byte `hwrxoff` headroom (`86 + 32 = 118 <= 0x84`), hands `p` straight to `pciedev` to stitch head + host payload zero-copy, and returns cleanly out of `wlc_recv` via a naked Thumb-2 trampoline. Full disassembly addresses, struct offsets and math are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- **RF-air injection proof**: Injected spoofed 802.11 Probe Requests on `owlymon0` -> received live over-the-air Probe Responses from nearby APs.
-- **Live Apple AWDL peer sync & bidirectional IPv6**: `ping -6` to a nearby Apple device over `awdl0` -> **10/10 packets, 0% loss** (min RTT 48 ms, `rx_lfrag_ok` zero-copy SplitRX active).
-- **Full AirDrop TLS/HTTPS `/Discover` & transfer**: `owly browse` & `omdrop` discover and exchange files with real iOS/macOS devices while **`wlp2s0` stays connected to Wi-Fi** (Shared mode on social channel 6 / 44 / 149).
+## Build and install
 
----
+Requires `clang`, `lld`, `llvm`, `python3`, `git`, `patch`, `dkms`, `base-devel`, `zstd`, kernel headers for your running kernel, and stock `linux-firmware` (`brcmfmac4350c2-pcie.bin[.zst|.xz]`, version `7.35.180.133`).
 
-## Prerequisites
-
-- Broadcom **BCM4350C2** (`14e4:43a3`) with stock `linux-firmware` `brcmfmac4350c2-pcie.bin` version **`7.35.180.133` (`FWID 01-c45b39d6`)** (SHA-256 `423c2373faf403ce39c822312f8f4810e63f5b67ea62bfd60552af119591b115`).
-  - `firmware/build.py` strictly verifies the exact SHA-256 before patching so incompatible revisions are never touched.
-- Build tools: `clang`, `lld`, `llvm`, `python3`, `git`, `patch`, `dkms`, `base-devel`, `zstd`, and headers for your running kernel (`linux-headers` / `linux-omarchy-headers`).
-- Userspace AWDL stack: **[Owly](https://github.com/t4t5/owly)** (`owlyd` + `owly-cli` + `omdrop-owl`), and optionally **[Omdrop](https://github.com/netmojo-systems/omdrop-plugin)** for the Omarchy top-bar UI.
-
----
-
-## Quick Start (Arch / Omarchy)
-
-### 1. Build & Install Patched Firmware + `brcmfmac` DKMS Driver
-
-```bash
+```sh
 git clone https://github.com/EazyLee30/bcm4350-airdrop-linux.git
 cd bcm4350-airdrop-linux
 ./scripts/install.sh
 ```
 
-Verify in `dmesg`:
-```
-brcmfmac: brcmf_feat_probe_bcm4350_mon: BCM4350-MON-V1 monitor/injection firmware detected
-```
+Outputs and installed files:
 
-Optional low-level RX/TX self-test:
-```bash
+- `/usr/lib/firmware/omdrop-4350/brcm/brcmfmac4350c2-pcie.bin` — locally patched firmware image (stock `/usr/lib/firmware/brcm/brcmfmac4350c2-pcie.bin*` is never modified).
+- `/etc/modprobe.d/brcmfmac-4350-airdrop.conf` — sets `options brcmfmac alternative_fw_path=omdrop-4350`.
+- `/usr/src/brcmfmac-4350-mon-1.0/` — registered DKMS source (`brcmfmac`, `brcmfmac-wcc`, `brcmfmac-cyw`, `brcmfmac-bca`, automatically MOK-signed if DKMS signing is configured).
+- `/etc/owly/drivers.toml` — enables `14e4:43a3` in `shared` mode for Owly.
+
+Verify that the patched firmware and driver are active, then run the standalone RX/TX check:
+
+```sh
+dmesg | grep BCM4350-MON
 sudo python3 scripts/test_monitor_inject.py
 ```
 
-### 2. Install Owly (+ Omdrop on Omarchy)
+### Pair with Owly and Omdrop
 
-Install `owly` / `omdrop-owl` (from AUR `yay -S omdrop-owl` or from source via `cargo build --release --locked -p owlyd -p owly-cli -p omdrop-owl`), then verify:
+Install [Owly](https://github.com/t4t5/owly) (`owlyd`, `owly`, `omdrop-owl`) and optionally [Omdrop](https://github.com/netmojo-systems/omdrop-plugin) on Omarchy:
 
-```bash
-owly doctor
-```
-
-Expected output:
-```
-station   wlp2s0 (brcmfmac, 14e4:43a3), tested
-mode      shared, channel 6
-card      phy0: ad-hoc yes, AP yes, active monitor no, monitor beside the station yes
-channels  6 ok, 44 ok, 149 ok
-ready
-```
-
-On Omarchy, install the top-bar panel:
-```bash
-omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git --enable --yes
-~/.config/omarchy/plugins/netmojo.omdrop/bin/install-omdrop
-```
-
-### 3. Open Firewall strictly on `awdl0` (if using UFW)
-
-```bash
+```sh
+# Firewall rules strictly scoped to awdl0 link-local (if using UFW)
 sudo ufw allow in on awdl0 from fe80::/10 to any port 8771 proto tcp comment 'owly-airdrop-tcp'
 sudo ufw allow in on awdl0 from fe80::/10 to any port 5353 proto udp comment 'owly-airdrop-mdns'
+
+# Verify radio & AirDrop readiness
+owly doctor
+omdrop doctor
 ```
 
-### 4. Use AirDrop
+| Mode in `/etc/owly/drivers.toml` | Behavior |
+| --- | --- |
+| `mode = "shared"` (default) | Keeps Wi-Fi connected while AirDrop runs; requires your Wi-Fi AP to be on AWDL social channel **6**, **44**, or **149** |
+| `mode = "exclusive"` | Works regardless of your AP's channel and prefers 5 GHz (**44** / **149**) for higher throughput; takes Wi-Fi down during the AirDrop session and restores it automatically on teardown |
 
-```bash
-# Receive via Omdrop (or click the Omdrop top-bar icon)
+Day-to-day usage:
+
+```sh
+# Omdrop (or toggle the top-bar icon on Omarchy)
 omdrop on
 omdrop off
+omdrop send /path/to/photo.jpg
 
-# Or use Owly directly
+# Owly CLI directly
 owly radio up
 owly browse
 owly receive --dir ~/Downloads
-owly send --to "My iPhone" photo.jpg
+owly send --to "My iPhone" /path/to/photo.jpg
 ```
 
----
+### Uninstall / rollback
 
-## Shared Mode vs. Exclusive Mode (Channel Note)
-
-- **Shared mode (default in `config/owly-drivers.toml`)**: Keeps Wi-Fi connected while running AirDrop. Requires your Wi-Fi AP to be on one of Apple's AWDL social channels (**6**, **44**, or **149**).
-- **Exclusive mode**: If your AP is on a non-social channel (or you want faster 5 GHz transfers on channel 44/149 while normally on 2.4 GHz), change `mode = "shared"` to `mode = "exclusive"` in `/etc/owly/drivers.toml`. `owlyd` temporarily brings down Wi-Fi during the AirDrop session and restores it automatically on teardown.
-
----
-
-## Rollback / Uninstall
-
-Your stock firmware and stock `brcmfmac` module are never overwritten. Roll back anytime with:
-
-```bash
+```sh
 ./scripts/uninstall.sh
 ```
 
----
+This removes the DKMS module, deletes `/etc/modprobe.d/brcmfmac-4350-airdrop.conf` and `/usr/lib/firmware/omdrop-4350/`, and reloads the untouched stock `brcmfmac` driver and firmware.
 
-## Technical Deep Dive
+## Current limits
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete BCM4350C2 disassembly map, struct offsets, SplitRX `LBF_RX_FRAG` zero-copy stitching math, and kernel driver hooks.
+- **Firmware revision pinned**: `firmware/build.py` checks for exact stock `brcmfmac4350c2-pcie.bin` version `7.35.180.133` (`FWID 01-c45b39d6`, `623304` bytes, SHA-256 `423c2373faf403ce39c822312f8f4810e63f5b67ea62bfd60552af119591b115`) and refuses other revisions to prevent jumping into mismatched ROM/RAM addresses.
+- **No firmware-offloaded AWDL**: AWDL timing, election, sync and `awdl0` run in userspace via `owly-awdl`. This matches macOS's own host-software architecture on BCM4350.
+- **Channel constraint in Shared mode**: Apple devices only visit AWDL social channels **6**, **44**, and **149**. On a non-social Wi-Fi channel, switch `/etc/owly/drivers.toml` to `mode = "exclusive"`.
+- **2.4 GHz throughput**: On channel 6, iPhones spend only 1–2 of every 16 AWDL slots on 2.4 GHz; large transfers are significantly faster on a 5 GHz AP on channel 44 or 149 (or in `exclusive` mode).
+- **SplitRX zero-copy scope**: The zero-copy `LBF_RX_FRAG` fast path intentionally targets AWDL Data frames (`BSSID 00:25:00:ff:94:73`) so normal `wlp2s0` Wi-Fi frames are never stolen from `wlc_recvdata`. Non-AWDL data frames captured on `owlymon0` remain limited to the 86-byte TCM head fragment.
+- **Monitor MTU**: `owlymon0` caps `mtu` and `max_mtu` at `1800` bytes (the `lbuf_alloc` ceiling minus `204` bytes of `wlc_d11hdrs` TX headroom). Standard `awdl0` MTU `1450` frames fit cleanly; large multi-frame A-MSDUs (`tx_amsdu = true`) are bounded to `1800` bytes.
+- **Kernel updates**: `kernel/brcmfmac-bcm4350-mon.patch` is generated against Linux `7.3.10`. Minor 7.3.x updates rebuild automatically via DKMS; future major kernel releases that change `brcmfmac` internals may require rebasing the ~280-line patch.
 
----
+## Credits
 
-## 中文简介
+- [Nexmon](https://github.com/seemoo-lab/nexmon) — Broadcom FullMAC firmware patching methodology and BCM4356/4358 reference structures.
+- [Owly](https://github.com/t4t5/owly) — userspace AWDL (`owly-awdl`), radio daemon (`owlyd`) and AirDrop protocol implementation.
+- [Omdrop](https://github.com/netmojo-systems/omdrop-plugin) — AirDrop receiver service and Omarchy top-bar integration.
+- Linux `brcmfmac` — upstream Broadcom FullMAC driver (`drivers/net/wireless/broadcom/brcm80211/brcmfmac`).
 
-本项目让搭载 **Broadcom BCM4350C2 (`14e4:43a3`)** 内置网卡的旧款 MacBook（如 MacBook9,1）在 Linux / Omarchy 上**无需任何外接 USB 网卡**即可原生支持 iOS / macOS 隔空投送（AirDrop）：
-
-- **纯源码固件补丁（`firmware/`）**：不分发 Broadcom 闭源二进制，安装脚本自动校验你本机 `linux-firmware` 中的 `7.35.180.133` 固件 SHA-256 并就地编译生成补丁固件到独立目录，解锁 Radiotap 监听、零拷贝 SplitRX AWDL 数据帧直通与原生 802.11 帧注入。
-- **DKMS 内核驱动补丁（`kernel/`）**：仅约 280 行改动，自动识别补丁固件、提供 `owlymon0` 监控与注入接口，保留原版驱动一键回滚。
-- **即插即用**：运行 `./scripts/install.sh` 后，配合 [Owly](https://github.com/t4t5/owly) 与 [Omdrop](https://github.com/netmojo-systems/omdrop-plugin) 即可直接在 Omarchy 顶部栏或终端收发 AirDrop（连接 6 / 44 / 149 信道 Wi-Fi 时可不断网共存；非社交信道可在 `/etc/owly/drivers.toml` 切至 `exclusive` 模式）。
-
----
-
-## Credits & License
-
-- Inspired by [seemoo-lab/nexmon](https://github.com/seemoo-lab/nexmon) (Broadcom firmware patching methodology), [t4t5/owly](https://github.com/t4t5/owly) (userspace AWDL & AirDrop), and [netmojo-systems/omdrop-plugin](https://github.com/netmojo-systems/omdrop-plugin).
-- Original code and scripts are MIT licensed; the Linux `brcmfmac` patch in `kernel/` is ISC licensed to match upstream `brcmfmac`.
+Original firmware patch source, scripts and documentation are [MIT licensed](LICENSE). The unified patch against Linux `brcmfmac` in `kernel/` follows upstream's ISC license. No Broadcom firmware binary is included in this repository.
