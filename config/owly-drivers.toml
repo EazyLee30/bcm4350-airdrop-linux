@@ -1,0 +1,10 @@
+# Install to /etc/owly/drivers.toml
+#
+# Shared mode keeps Wi-Fi connected when your AP is on an AWDL social channel (6, 44, or 149).
+# If your AP is on another channel or you want 5 GHz (ch 44/149) while connected to a 2.4 GHz AP,
+# change `mode = "shared"` to `mode = "exclusive"`.
+
+[devices."14e4:43a3"]
+status = "tested"
+mode = "shared"
+notes = "Apple Broadcom BCM4350C2 (14e4:43a3) with BCM4350-MON-V1 monitor/injection firmware and patched brcmfmac driver."

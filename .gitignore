@@ -1,0 +1,9 @@
+build/
+*.bin
+*.elf
+*.o
+*.ko
+*.zst
+__pycache__/
+*.pyc
+.DS_Store

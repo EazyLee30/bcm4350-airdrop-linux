@@ -1,0 +1,525 @@
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+index e5ca0f5..5f18d04 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+@@ -8,6 +8,7 @@
+ ccflags-y += \
+ 	-I $(src) \
+ 	-I $(src)/../include
++ccflags-$(CONFIG_BRCMDBG) += -DDEBUG
+ 
+ obj-$(CONFIG_BRCMFMAC) += brcmfmac.o
+ brcmfmac-objs += \
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/module.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/module.c
+index 1e1c79b..c5f9a60 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/module.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/module.c
+@@ -22,6 +22,7 @@ static void __exit brcmf_bca_exit(void)
+ 
+ MODULE_DESCRIPTION("Broadcom FullMAC WLAN driver plugin for Broadcom AP chipsets");
+ MODULE_LICENSE("Dual BSD/GPL");
++MODULE_VERSION("1.0");
+ MODULE_IMPORT_NS("BRCMFMAC");
+ 
+ module_init(brcmf_bca_init);
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 62d072b..71c1e7d 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -951,7 +951,7 @@ static struct wireless_dev *brcmf_mon_add_vif(struct wiphy *wiphy,
+ 		goto err_free_vif;
+ 	}
+ 
+-	cfg->pub->mon_if = ifp;
++	WRITE_ONCE(cfg->pub->mon_if, ifp);
+ 
+ 	return &vif->wdev;
+ 
+@@ -966,12 +966,14 @@ static int brcmf_mon_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+ 	struct net_device *ndev = wdev->netdev;
+ 
+-	ndev->netdev_ops->ndo_stop(ndev);
++	WRITE_ONCE(cfg->pub->mon_if, NULL);
++	if (ndev->flags & IFF_UP)
++		ndev->netdev_ops->ndo_stop(ndev);
++	else
++		brcmf_mon_tx_flush(cfg->pub);
+ 
+ 	brcmf_net_detach(ndev, true);
+ 
+-	cfg->pub->mon_if = NULL;
+-
+ 	return 0;
+ }
+ 
+@@ -7507,6 +7509,7 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 	struct ieee80211_iface_limit *c0_limits = NULL;
+ 	struct ieee80211_iface_limit *p2p_limits = NULL;
+ 	struct ieee80211_iface_limit *mbss_limits = NULL;
++	struct ieee80211_iface_limit *ibss_limits = NULL;
+ 	bool mon_flag, mbss, p2p, rsdb, mchan;
+ 	int i, c, n_combos, n_limits;
+ 
+@@ -7516,7 +7519,7 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 	rsdb = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_RSDB);
+ 	mchan = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MCHAN);
+ 
+-	n_combos = 1 + !!(p2p && !rsdb) + !!mbss;
++	n_combos = 1 + !!(p2p && !rsdb) + !!mbss + !!mon_flag;
+ 	combo = kzalloc_objs(*combo, n_combos);
+ 	if (!combo)
+ 		goto err;
+@@ -7610,6 +7613,22 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 		combo[c].limits = mbss_limits;
+ 	}
+ 
++	if (mon_flag) {
++		c++;
++		i = 0;
++		ibss_limits = kzalloc_objs(*ibss_limits, 2);
++		if (!ibss_limits)
++			goto err;
++		ibss_limits[i].max = 1;
++		ibss_limits[i++].types = BIT(NL80211_IFTYPE_ADHOC);
++		ibss_limits[i].max = 1;
++		ibss_limits[i++].types = BIT(NL80211_IFTYPE_MONITOR);
++		combo[c].num_different_channels = 1;
++		combo[c].max_interfaces = 2;
++		combo[c].n_limits = i;
++		combo[c].limits = ibss_limits;
++	}
++
+ 	wiphy->n_iface_combinations = n_combos;
+ 	wiphy->iface_combinations = combo;
+ 	return 0;
+@@ -7618,6 +7637,7 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 	kfree(c0_limits);
+ 	kfree(p2p_limits);
+ 	kfree(mbss_limits);
++	kfree(ibss_limits);
+ 	kfree(combo);
+ 	return -ENOMEM;
+ }
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index a3d6623..d8a2dfd 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/inetdevice.h>
+ #include <linux/property.h>
++#include <linux/unaligned.h>
+ #include <net/cfg80211.h>
+ #include <net/rtnetlink.h>
+ #include <net/addrconf.h>
+@@ -699,6 +700,171 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ 	}
+ }
+ 
++#define BCM4350_IOCTL_INJECT			401
++#define BCM4350_MON_TX_BATCH_MAX		4096
++#define BCM4350_MON_TX_QLEN_MAX			256
++#define BCM4350_MON_TX_MAX_FRAME		1800
++
++struct bcm4350_tx_hdr {
++	__le16 frame_len;
++	__le16 flags;
++	__le32 rspec;
++} __packed;
++
++static int brcmf_mon_parse_tx_rtap(const u8 *data, size_t len,
++				   u16 *rtap_len_out, u32 *rspec_out,
++				   u16 *flags_out)
++{
++	struct ieee80211_radiotap_iterator iter;
++	struct ieee80211_radiotap_header *rthdr;
++	bool has_mcs = false;
++	u32 rspec = 0;
++	u16 rtap_len;
++	u16 flags = 0;
++	int ret;
++
++	if (len < sizeof(*rthdr))
++		return -EINVAL;
++
++	rthdr = (struct ieee80211_radiotap_header *)data;
++	if (rthdr->it_version != 0)
++		return -EINVAL;
++
++	rtap_len = le16_to_cpu(rthdr->it_len);
++	if (rtap_len < sizeof(*rthdr) || rtap_len >= len)
++		return -EINVAL;
++
++	if (len - rtap_len < 10 || len - rtap_len > BCM4350_MON_TX_MAX_FRAME)
++		return -EINVAL;
++
++	ret = ieee80211_radiotap_iterator_init(&iter, rthdr, len, NULL);
++	if (ret)
++		return ret;
++
++	while (!(ret = ieee80211_radiotap_iterator_next(&iter))) {
++		switch (iter.this_arg_index) {
++		case IEEE80211_RADIOTAP_RATE:
++			if (!has_mcs)
++				rspec = *iter.this_arg;
++			break;
++		case IEEE80211_RADIOTAP_MCS: {
++			u8 known = iter.this_arg[0];
++			u8 mflags = iter.this_arg[1];
++			u8 mcs = iter.this_arg[2];
++
++			if (known & IEEE80211_RADIOTAP_MCS_HAVE_MCS) {
++				has_mcs = true;
++				rspec = 0x01000000u | (mcs & 0x07u);
++				if ((known & IEEE80211_RADIOTAP_MCS_HAVE_GI) &&
++				    (mflags & IEEE80211_RADIOTAP_MCS_SGI))
++					rspec |= 0x00800000u;
++			}
++			break;
++		}
++		case IEEE80211_RADIOTAP_TX_FLAGS: {
++			u16 txf = get_unaligned_le16(iter.this_arg);
++
++			if (txf & IEEE80211_RADIOTAP_F_TX_NOACK)
++				flags |= 1;
++			break;
++		}
++		default:
++			break;
++		}
++	}
++
++	if (ret != -ENOENT)
++		return ret;
++
++	*rtap_len_out = rtap_len;
++	*rspec_out = rspec;
++	*flags_out = flags;
++	return 0;
++}
++
++static void brcmf_mon_tx_worker(struct work_struct *work)
++{
++	struct brcmf_pub *drvr = container_of(work, struct brcmf_pub, mon_tx_work);
++	struct brcmf_if *pri_ifp;
++	struct brcmf_if *mon_if;
++	struct sk_buff *skb;
++	u8 *buf = drvr->mon_tx_buf;
++
++	if (!buf || !drvr->mon_inject_fw)
++		return;
++
++	while (drvr->bus_if->state == BRCMF_BUS_UP) {
++		u32 batch_len = 0;
++		u32 batch_pkts = 0;
++		u32 batch_bytes = 0;
++
++		while ((skb = skb_dequeue(&drvr->mon_tx_q)) != NULL) {
++			u16 rtap_len, flags;
++			u32 rspec, frame_len, step;
++			struct bcm4350_tx_hdr *hdr;
++
++			if (skb_linearize(skb) ||
++			    brcmf_mon_parse_tx_rtap(skb->data, skb->len,
++						    &rtap_len, &rspec, &flags)) {
++				mon_if = READ_ONCE(drvr->mon_if);
++				if (mon_if && mon_if->ndev)
++					mon_if->ndev->stats.tx_dropped++;
++				dev_kfree_skb_any(skb);
++				continue;
++			}
++
++			frame_len = skb->len - rtap_len;
++			step = ALIGN(sizeof(*hdr) + frame_len, 4);
++
++			if (batch_len && batch_len + step > BCM4350_MON_TX_BATCH_MAX) {
++				skb_queue_head(&drvr->mon_tx_q, skb);
++				break;
++			}
++
++			hdr = (struct bcm4350_tx_hdr *)(buf + batch_len);
++			hdr->frame_len = cpu_to_le16((u16)frame_len);
++			hdr->flags = cpu_to_le16(flags);
++			hdr->rspec = cpu_to_le32(rspec);
++			memcpy(buf + batch_len + sizeof(*hdr),
++			       skb->data + rtap_len, frame_len);
++			if (step > sizeof(*hdr) + frame_len)
++				memset(buf + batch_len + sizeof(*hdr) + frame_len, 0,
++				       step - (sizeof(*hdr) + frame_len));
++
++			batch_len += step;
++			batch_pkts++;
++			batch_bytes += skb->len;
++			dev_kfree_skb_any(skb);
++		}
++
++		if (!batch_len)
++			break;
++
++		pri_ifp = brcmf_get_ifp(drvr, 0);
++		if (!pri_ifp || drvr->bus_if->state != BRCMF_BUS_UP)
++			break;
++
++		mon_if = READ_ONCE(drvr->mon_if);
++		if (brcmf_fil_cmd_data_set(pri_ifp, BCM4350_IOCTL_INJECT,
++					   buf, batch_len) == 0) {
++			if (mon_if && mon_if->ndev) {
++				mon_if->ndev->stats.tx_packets += batch_pkts;
++				mon_if->ndev->stats.tx_bytes += batch_bytes;
++			}
++		} else {
++			if (mon_if && mon_if->ndev)
++				mon_if->ndev->stats.tx_errors += batch_pkts;
++		}
++	}
++}
++
++void brcmf_mon_tx_flush(struct brcmf_pub *drvr)
++{
++	skb_queue_purge(&drvr->mon_tx_q);
++	cancel_work_sync(&drvr->mon_tx_work);
++	skb_queue_purge(&drvr->mon_tx_q);
++}
++
+ static int brcmf_net_mon_open(struct net_device *ndev)
+ {
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+@@ -712,17 +878,21 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+ 	if (err) {
+ 		bphy_err(drvr, "BRCMF_C_GET_MONITOR error (%d)\n", err);
+ 		return err;
+-	} else if (monitor) {
++	} else if (monitor && !drvr->mon_inject_fw) {
+ 		bphy_err(drvr, "Monitor mode is already enabled\n");
+ 		return -EEXIST;
+ 	}
+ 
+-	monitor = 3;
++	monitor = drvr->mon_inject_fw ? 2 : 3;
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+-	if (err)
++	if (err) {
+ 		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
++		return err;
++	}
+ 
+-	return err;
++	netif_carrier_on(ndev);
++	netif_start_queue(ndev);
++	return 0;
+ }
+ 
+ static int brcmf_net_mon_stop(struct net_device *ndev)
+@@ -730,14 +900,20 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 	u32 monitor;
+-	int err;
++	int err = 0;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+-	monitor = 0;
+-	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+-	if (err)
+-		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
++	netif_stop_queue(ndev);
++	netif_carrier_off(ndev);
++	brcmf_mon_tx_flush(drvr);
++
++	if (drvr->bus_if->state == BRCMF_BUS_UP) {
++		monitor = 0;
++		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
++		if (err)
++			bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
++	}
+ 
+ 	return err;
+ }
+@@ -745,8 +921,19 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
+ static netdev_tx_t brcmf_net_mon_start_xmit(struct sk_buff *skb,
+ 					    struct net_device *ndev)
+ {
+-	dev_kfree_skb_any(skb);
++	struct brcmf_if *ifp = netdev_priv(ndev);
++	struct brcmf_pub *drvr = ifp->drvr;
+ 
++	if (!drvr->mon_inject_fw || !drvr->mon_tx_buf ||
++	    drvr->bus_if->state != BRCMF_BUS_UP ||
++	    skb_queue_len(&drvr->mon_tx_q) >= BCM4350_MON_TX_QLEN_MAX) {
++		ndev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	skb_queue_tail(&drvr->mon_tx_q, skb);
++	queue_work(system_highpri_wq, &drvr->mon_tx_work);
+ 	return NETDEV_TX_OK;
+ }
+ 
+@@ -754,6 +941,7 @@ static const struct net_device_ops brcmf_netdev_ops_mon = {
+ 	.ndo_open = brcmf_net_mon_open,
+ 	.ndo_stop = brcmf_net_mon_stop,
+ 	.ndo_start_xmit = brcmf_net_mon_start_xmit,
++	.ndo_set_mac_address = eth_mac_addr,
+ };
+ 
+ int brcmf_net_mon_attach(struct brcmf_if *ifp)
+@@ -766,6 +954,10 @@ int brcmf_net_mon_attach(struct brcmf_if *ifp)
+ 
+ 	ndev = ifp->ndev;
+ 	ndev->netdev_ops = &brcmf_netdev_ops_mon;
++	ndev->mtu = 1800;
++	ndev->min_mtu = 68;
++	ndev->max_mtu = 1800;
++	eth_hw_addr_set(ndev, drvr->mac);
+ 
+ 	err = cfg80211_register_netdevice(ndev);
+ 	if (err)
+@@ -1371,6 +1563,9 @@ int brcmf_attach(struct device *dev)
+ 		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
+ 
+ 	mutex_init(&drvr->proto_block);
++	skb_queue_head_init(&drvr->mon_tx_q);
++	INIT_WORK(&drvr->mon_tx_work, brcmf_mon_tx_worker);
++	drvr->mon_tx_buf = kmalloc(BCM4350_MON_TX_BATCH_MAX, GFP_KERNEL);
+ 
+ 	/* Link to bus module */
+ 	drvr->hdrlen = 0;
+@@ -1487,6 +1682,7 @@ void brcmf_detach(struct device *dev)
+ #endif
+ 
+ 	brcmf_bus_change_state(bus_if, BRCMF_BUS_DOWN);
++	brcmf_mon_tx_flush(drvr);
+ 	/* make sure primary interface removed last */
+ 	for (i = BRCMF_MAX_IFS - 1; i > -1; i--) {
+ 		struct brcmf_if *ifp = drvr->iflist[i];
+@@ -1521,9 +1717,13 @@ void brcmf_detach(struct device *dev)
+ 	brcmf_proto_detach(drvr);
+ 
+ 	if (drvr->mon_if) {
+-		brcmf_net_detach(drvr->mon_if->ndev, false);
+-		drvr->mon_if = NULL;
++		struct brcmf_if *mon_if = drvr->mon_if;
++
++		WRITE_ONCE(drvr->mon_if, NULL);
++		brcmf_net_detach(mon_if->ndev, false);
+ 	}
++	kfree(drvr->mon_tx_buf);
++	drvr->mon_tx_buf = NULL;
+ 
+ 	if (drvr->config) {
+ 		brcmf_p2p_detach(&drvr->config->p2p);
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+index 399b681..d9a8475 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+@@ -118,6 +118,10 @@ struct brcmf_pub {
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+ 	struct brcmf_if *mon_if;
++	bool mon_inject_fw;
++	struct sk_buff_head mon_tx_q;
++	struct work_struct mon_tx_work;
++	u8 *mon_tx_buf;
+ 
+ 	struct mutex proto_block;
+ 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
+@@ -221,6 +225,7 @@ void brcmf_netif_rx(struct brcmf_if *ifp, struct sk_buff *skb);
+ void brcmf_netif_mon_rx(struct brcmf_if *ifp, struct sk_buff *skb);
+ void brcmf_net_detach(struct net_device *ndev, bool locked);
+ int brcmf_net_mon_attach(struct brcmf_if *ifp);
++void brcmf_mon_tx_flush(struct brcmf_pub *drvr);
+ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on);
+ int __init brcmf_core_init(void);
+ void __exit brcmf_core_exit(void);
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cyw/module.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cyw/module.c
+index ce5fcfd..5c33fbf 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cyw/module.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cyw/module.c
+@@ -22,6 +22,7 @@ static void __exit brcmf_cyw_exit(void)
+ 
+ MODULE_DESCRIPTION("Broadcom FullMAC WLAN driver plugin for Cypress/Infineon chipsets");
+ MODULE_LICENSE("Dual BSD/GPL");
++MODULE_VERSION("1.0");
+ MODULE_IMPORT_NS("BRCMFMAC");
+ 
+ module_init(brcmf_cyw_init);
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+index 488364e..a78331c 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -286,6 +286,24 @@ static int brcmf_feat_fwcap_debugfs_read(struct seq_file *seq, void *data)
+ 	return 0;
+ }
+ 
++static void brcmf_feat_probe_bcm4350_mon(struct brcmf_if *ifp)
++{
++	char buf[16] = {};
++	int err;
++
++	ifp->fwil_fwerr = true;
++	err = brcmf_fil_cmd_data_get(ifp, 400, buf, sizeof(buf));
++	ifp->fwil_fwerr = false;
++
++	if (!err && memcmp(buf, "BCM4350-MON-V1", 14) == 0) {
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MONITOR) |
++					 BIT(BRCMF_FEAT_MONITOR_FLAG) |
++					 BIT(BRCMF_FEAT_MONITOR_FMT_RADIOTAP);
++		ifp->drvr->mon_inject_fw = true;
++		brcmf_info("BCM4350-MON-V1 monitor/injection firmware detected\n");
++	}
++}
++
+ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
+@@ -343,6 +361,7 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ 
+ 	brcmf_feat_wlc_version_overrides(drvr);
+ 	brcmf_feat_firmware_overrides(drvr);
++	brcmf_feat_probe_bcm4350_mon(ifp);
+ 
+ 	brcmf_fwvid_feat_attach(ifp);
+ 
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index ff47d48..a0c402e 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1204,6 +1204,23 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ 
+ 	skb_trim(skb, buflen);
+ 
++	if (drvr->mon_inject_fw && skb->len >= 16) {
++		static const u8 bcm4350_mon_magic[8] = {
++			0xff, 0xfe, 0x4d, 0x4f, 0x4e, 0x52, 0x88, 0xb5
++		};
++
++		if (memcmp(skb->data, bcm4350_mon_magic, 8) == 0) {
++			ifp = READ_ONCE(drvr->mon_if);
++			if (!ifp || !ifp->ndev) {
++				brcmu_pkt_buf_free_skb(skb);
++				return;
++			}
++			skb_pull(skb, 8);
++			brcmf_netif_mon_rx(ifp, skb);
++			return;
++		}
++	}
++
+ 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
+ 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
+ 		ifp = msgbuf->drvr->mon_if;
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/module.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/module.c
+index cfe01ca..3e4a3be 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/module.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/module.c
+@@ -22,6 +22,7 @@ static void __exit brcmf_wcc_exit(void)
+ 
+ MODULE_DESCRIPTION("Broadcom FullMAC WLAN driver plugin for Broadcom mobility chipsets");
+ MODULE_LICENSE("Dual BSD/GPL");
++MODULE_VERSION("1.0");
+ MODULE_IMPORT_NS("BRCMFMAC");
+ 
+ module_init(brcmf_wcc_init);
